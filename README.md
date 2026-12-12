@@ -1,91 +1,103 @@
-# PayFlow — Payment Orchestration & Ledger Engine
+# LedgerPay
 
-A production-style payment gateway backend built with Spring Boot, modeled on how real payment platforms like Razorpay and Stripe handle money movement safely under concurrent load.
+**Payment Orchestration & Ledger Engine**
+
+A production-style payment gateway backend built with Spring Boot. It is modeled on how platforms such as Razorpay and Stripe move money safely under concurrent load.
+
+`Java 21` · `Spring Boot 4` · `PostgreSQL` · `Spring Security` · `Resilience4j` · `Testcontainers` · `Docker`
+
+## Contents
+
+- [The Problem](#the-problem)
+- [Engineering Highlights](#engineering-highlights)
+- [Architecture](#architecture)
+- [Tech Stack](#tech-stack)
+- [Getting Started](#getting-started)
+- [Testing](#testing)
+- [API Documentation](#api-documentation)
+- [Project Structure](#project-structure)
+- [Roadmap](#roadmap)
 
 ## The Problem
 
-Moving money over an API is deceptively hard. Networks retry requests. Multiple requests can hit the same account balance at the same instant. A webhook notification failing shouldn't be able to undo a payment that already succeeded. PayFlow is built specifically to solve these problems correctly — not just to expose CRUD endpoints over a `payments` table.
+Moving money over an API is deceptively hard:
 
-## Key Engineering Highlights
+- Networks retry requests.
+- Several requests can hit the same balance at the same instant.
+- A failed webhook notification must not undo a successful payment.
 
-- **Idempotent payments** — protected at both the application layer (fast-path check) and the database layer (unique constraint + graceful conflict recovery), so a retried request can never create a duplicate charge.
-- **Double-entry ledger accounting** — every payment produces a balanced debit/credit pair, verifiable independently of the wallet balance, the same principle real accounting systems use.
-- **Concurrency-safe balance updates** — empirically tested under 10 simultaneous requests against the same wallet. Optimistic locking was tried first, measured under real contention, and found insufficient at this load — replaced with pessimistic locking (`SELECT ... FOR UPDATE`) after comparing both with real data.
-- **Decoupled, resilient webhook delivery** — async, HMAC-signed, retried with exponential backoff, and protected by a circuit breaker that fails fast once a merchant endpoint is confirmed down — rather than repeatedly wasting time on a dead server.
-- **Dual authentication model** — long-lived API keys for merchant server-to-server calls, short-lived JWTs for internal admin operations, reflecting the different risk profiles of each caller type.
-- **Tested against real Postgres**, not H2 — via Testcontainers — because the correctness guarantees above depend on real database constraint and locking behavior that in-memory databases don't reliably replicate.
+LedgerPay is built to solve these problems correctly, going well beyond CRUD endpoints over a `payments` table.
+
+## Engineering Highlights
+
+| Concern | Solution |
+|---|---|
+| **Duplicate requests** | Idempotency is enforced by an application-level fast-path check and a database unique constraint with graceful conflict recovery, so a retried request cannot create a duplicate charge. |
+| **Accounting integrity** | Every payment creates a balanced debit and credit pair in a double-entry ledger, verifiable independently of the wallet balance. |
+| **Concurrent balance updates** | Pessimistic locking (`SELECT ... FOR UPDATE`) protects wallet balances. |
+| **Webhook delivery** | Asynchronous, HMAC-signed delivery with exponential backoff. A circuit breaker fails fast once a merchant endpoint is confirmed down. |
+| **Authentication** | Long-lived API keys for merchant server-to-server calls and short-lived JWTs for internal admin operations, matching each caller's risk profile. |
+| **Test fidelity** | Tests run against real PostgreSQL through Testcontainers, because constraint and locking behaviour is not reliably reproduced by in-memory databases. |
+
+### Design decision: pessimistic over optimistic locking
+
+Optimistic locking was implemented first and tested with 10 simultaneous requests against the same wallet. It proved insufficient under that contention. After comparing both approaches with real data, it was replaced with pessimistic locking.
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    Client([Merchant / Admin Client])
-
-    subgraph Security["Security Layer"]
-        ApiKeyFilter["API Key Filter<br/>(Merchants)"]
-        JwtFilter["JWT Filter<br/>(Admins)"]
-        RateLimit["Rate Limiter<br/>(Bucket4j, per-merchant)"]
-    end
-
-    Controller["Controller Layer<br/>(PaymentController, AdminController)"]
-    Service["PaymentService<br/>(idempotency · ledger · locking)"]
-
-    subgraph Data["Data Layer"]
-        DB[(PostgreSQL)]
-    end
-
-    subgraph Async["Async Webhook Delivery"]
-        EventListener["TransactionalEventListener<br/>(AFTER_COMMIT)"]
-        WebhookService["WebhookDeliveryService<br/>(HMAC-signed, Circuit Breaker)"]
-        Retry["Retry Scheduler<br/>(exponential backoff)"]
-    end
-
-    Merchant([Merchant's Server])
-
-    Client --> ApiKeyFilter
-    Client --> JwtFilter
-    ApiKeyFilter --> RateLimit
-    RateLimit --> Controller
-    JwtFilter --> Controller
-    Controller --> Service
-    Service <--> DB
-    Service -.publishes event.-> EventListener
-    EventListener --> WebhookService
-    WebhookService --> Merchant
-    Retry --> WebhookService
+```
+Merchant ── API key ──┐
+                      ├──▶  LedgerPay API ──▶  PostgreSQL (payments, wallets, ledger)
+Admin ───── JWT ──────┘          │
+                                 └── async, HMAC-signed ──▶  Merchant webhook
 ```
 
 ## Tech Stack
 
-Java 21 · Spring Boot 4 · Spring Data JPA · Spring Security · PostgreSQL · Resilience4j · Bucket4j · JWT · Testcontainers · JUnit 5 / Mockito · Docker
-
-## API Documentation
-
-- **Interactive Swagger UI:** `http://localhost:8080/swagger-ui.html` (once running)
-- **Postman Collection:** [`docs/payflow-postman-collection.json`](./docs/payflow-postman-collection.json)
+| Area | Technology |
+|---|---|
+| Language and framework | Java 21, Spring Boot 4 |
+| Data | PostgreSQL, Spring Data JPA |
+| Security | Spring Security, JWT |
+| Resilience and rate limiting | Resilience4j, Bucket4j |
+| Testing | JUnit 5, Mockito, MockMvc, Testcontainers |
+| Tooling | Maven, Docker |
 
 ## Getting Started
-> **Note:** Default credentials/secrets above are for local development only.
-> In production, set `PAYFLOW_JWT_SECRET`, `PAYFLOW_ADMIN_USERNAME`, and
-> `PAYFLOW_ADMIN_PASSWORD` as environment variables.
 
 ### Prerequisites
+
 - JDK 21
 - Maven
-- PostgreSQL (or Docker, for Testcontainers-based tests)
+- PostgreSQL
+- Docker (for Testcontainers-based tests)
 
-### Running locally
+### Run locally
 
 1. Create the database:
-```sql
+
+   ```sql
    CREATE DATABASE payflow_db;
-```
-2. Configure `src/main/resources/application.yml` with your local Postgres credentials.
-3. Run:
-```bash
+   ```
+
+2. Add your local PostgreSQL credentials to `src/main/resources/application.yml`.
+3. Start the application:
+
+   ```bash
    mvn spring-boot:run
-```
-4. The API is available at `http://localhost:8080`.
+   ```
+
+The API is available at `http://localhost:8080`.
+
+### Configuration
+
+Default credentials and secrets are for local development only. In production, set these environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `PAYFLOW_JWT_SECRET` | Secret used to sign JWTs |
+| `PAYFLOW_ADMIN_USERNAME` | Admin username |
+| `PAYFLOW_ADMIN_PASSWORD` | Admin password |
 
 ## Testing
 
@@ -93,22 +105,24 @@ Java 21 · Spring Boot 4 · Spring Data JPA · Spring Security · PostgreSQL · 
 mvn test
 ```
 
-Includes unit tests (Mockito), integration tests against a real Postgres instance via Testcontainers, and security-layer tests via MockMvc.
+The suite includes unit tests (Mockito), integration tests against PostgreSQL (Testcontainers) and security-layer tests (MockMvc).
+
+## API Documentation
+
+- **Swagger UI:** `http://localhost:8080/swagger-ui.html` (while the application is running)
+- **Postman collection:** `docs/payflow-postman-collection.json`
 
 ## Project Structure
 
+```
 src/main/java/com/niteshmishra/payflow/
-├── controller/ REST endpoints
-├── service/ Business logic
-├── repository/ Data access (Spring Data JPA)
-├── entity/ JPA-mapped domain models
-├── dto/ API request/response shapes
-├── mapper/ Entity ↔ DTO conversion
-├── exception/ Centralized error handling
-└── config/ Security, async, rate limiting, resilience config
+├── controller/    # REST endpoints
+├── service/       # Business logic
+├── repository/    # Data access (Spring Data JPA)
+├── entity/        # JPA domain models
+├── dto/           # API request and response shapes
+├── mapper/        # Entity and DTO conversion
+├── exception/     # Centralized error handling
+└── config/        # Security, async, rate limiting, resilience
+```
 
-## What I'd Add Next
-
-- Shared rate-limit state across multiple instances (currently per-instance, would move to Redis for horizontal scaling)
-- Merchant self-service onboarding (currently seeded manually)
-- Correlation ID propagation across async thread boundaries (currently scoped to the originating request thread only)
